@@ -1,0 +1,26 @@
+{
+  "delayed_jobs": {
+    "job_count": 20,
+    "delay_seconds_per_job": 0.005,
+    "sequential": {
+      "wall_seconds": 0.33155459999989034,
+      "throughput_jobs_per_second": 60.321889667664436,
+      "errors": 0
+    },
+    "threads": {
+      "wall_seconds": 0.11498790000018744,
+      "throughput_jobs_per_second": 173.93134408026756,
+      "errors": 0,
+      "concurrency_limit": 3
+    }
+  },
+  "cpu_jobs": {
+    "job_count": 8,
+    "iterations_per_job": 200000,
+    "process_workers": 3,
+    "sequential_wall_seconds": 0.09588559999997415,
+    "process_wall_seconds": 0.2700265999999374,
+    "sequential_errors": 0,
+    "process_errors": 0
+  }
+}

@@ -16,6 +16,14 @@ from online_school.analysis import (
     default_analyzer_registry,
 )
 from online_school.jsonl_import import import_jsonl, import_source
+from online_school.jobs import (
+    AnalysisExecutor,
+    AnalysisJob,
+    JobRejected,
+    JobStatus,
+    SlowAnalysisAdapter,
+    SyncAnalysisAdapter,
+)
 from online_school.models import AiDeclaration, Submission
 from online_school.repository import InMemorySubmissionRepository
 from online_school.service import AcceptOutcome, IntakeService
@@ -47,6 +55,8 @@ __all__ = [
     "AnalysisContext",
     "AnalysisReport",
     "AnalysisService",
+    "AnalysisExecutor",
+    "AnalysisJob",
     "AiDeclaration",
     "Assignment",
     "AssignmentCatalog",
@@ -67,6 +77,10 @@ __all__ = [
     "SourceEvidence",
     "SubmissionSource",
     "TemplateAnalyzer",
+    "JobRejected",
+    "JobStatus",
+    "SlowAnalysisAdapter",
+    "SyncAnalysisAdapter",
     "catalog_from_payload",
     "default_analyzer_registry",
     "import_jsonl",

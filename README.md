@@ -100,6 +100,38 @@ report = service.analyze(
 - `compare_ast_code` — AST-сравнение с нормализацией имён;
 - `compare_submissions` — сравнение только одного задания и разных студентов.
 
+## Лабораторная 3: ограниченный исполнитель
+
+Модуль `online_school.jobs` содержит `AnalysisJob`, `AnalysisExecutor`,
+bounded queue, лимит потоков, тайм-ауты, отмену и отдельные статусы
+`succeeded`, `failed`, `timed_out` и `cancelled`. Синхронный анализатор
+выполняется в `ThreadPoolExecutor`, поэтому CPU/блокирующий вызов не выполняется
+в event loop. Адаптеры должны кооперативно проверять переданный event отмены:
+потоки Python не позволяют принудительно остановить произвольный зависший вызов.
+`shutdown()` сигнализирует отмену и дожидается завершения выполняющихся адаптеров.
+
+Пакетный CLI:
+
+```powershell
+.\.venv\Scripts\analysis-jobs examples\submissions.jsonl --assignments examples\assignments.json --analyzer length --concurrency 3 --queue-limit 20
+```
+
+Он печатает JSON со статусами jobs и ошибками входных строк. Очередь
+ограничивает ожидающую нагрузку сверх доступных worker slots; batch CLI
+дренирует её и продолжает обработку всего файла. Прямой вызов `submit` при
+полной очереди возвращает `queue_full` до создания job, а исходная сдача не
+изменяется. `SlowAnalysisAdapter` предназначен для детерминированных тестов
+задержки, ошибки и кооперативной отмены.
+
+Сравнение моделей исполнения:
+
+```powershell
+.\.venv\Scripts\python -m online_school.job_benchmarks --output reports\lab-3-stage-a-measurements.json
+```
+
+Скрипт сравнивает последовательное/поточное выполнение задерживающихся задач
+и последовательный/process-pool CPU workload на одинаковых входных данных.
+
 `SimilarityScore.score` равен `None` при пустых признаках или некорректном
 коде. Поле `status` различает `ok`, `insufficient_data` и `invalid_code`.
 `evidence` содержит диапазоны строк разрешённых шаблонов и не является
