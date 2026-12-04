@@ -164,4 +164,34 @@ precision/recall/F1 и долю неопределённых результат�
 
 ## Ограничения
 
-Хранилище в памяти одного запуска. Повторный запуск CLI прежние сдачи не видит. Повтор того же идентификатора с другим `timestamp`, но тем же текстом и кодом, считается дубликатом и не обновляет время. Код из сдачи не исполняется.
+`school-import` и пакетный `analysis-jobs` работают в памяти одного запуска.
+Для сохранённой истории лабораторной 3 используйте `analysis-state`. Код из
+сдачи не исполняется. Лимит конкурентности действует внутри одного процесса;
+несколько одновременно запущенных CLI-процессов не используют общий глобальный
+лимит.
+
+## Лабораторная 3: SQLite и повторный запуск
+
+`analysis-state` использует SQLite из стандартной библиотеки. Команды `submit`,
+`analyze`, `status` и `report` работают с одной базой данных (по умолчанию
+`data/analysis.sqlite3`). Каждая команда запускается отдельным процессом, поэтому
+пример ниже одновременно проверяет сохранение и чтение после перезапуска:
+
+```powershell
+.\.venv\Scripts\analysis-state submit examples\submission.json --assignments examples\assignments.json --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state analyze sub-persistent-001 --assignments examples\assignments.json --analyzer length --idempotency-key demo-analysis-1 --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state status "<JOB_ID из результата analyze>" --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state report "<JOB_ID из результата analyze>" --database data\analysis.sqlite3
+```
+
+Для того же `idempotency_key` и тех же `submission_hash`, analyzer и config
+возвращается исходное задание. Повтор ключа с другой нагрузкой даёт
+`idempotency_conflict`. После ошибки новый запуск выполняется с новым ключом и
+получает следующий `attempt_no`; предыдущая попытка остаётся в истории.
+
+Отчёт и статус `succeeded` записываются одной SQLite-транзакцией. Сдачи
+неизменяемы: обновлённая работа должна иметь новый `submission_id`. При старте
+CLI незавершённое задание считается прерванным, если процесс-владелец уже
+завершился; оно сохраняется как `failed` с `error_code=interrupted`. При этом
+повторный запрос с тем же ключом возвращает сохранённое состояние, а повторная
+попытка требует нового ключа.

@@ -15,6 +15,12 @@ from online_school.analysis import (
     TemplateAnalyzer,
     default_analyzer_registry,
 )
+from online_school.analysis_repository import (
+    AnalysisRepository,
+    IdempotencyConflict,
+    InMemoryAnalysisRepository,
+    SQLiteAnalysisRepository,
+)
 from online_school.jsonl_import import import_jsonl, import_source
 from online_school.jobs import (
     AnalysisExecutor,
@@ -57,6 +63,7 @@ __all__ = [
     "AnalysisService",
     "AnalysisExecutor",
     "AnalysisJob",
+    "AnalysisRepository",
     "AiDeclaration",
     "Assignment",
     "AssignmentCatalog",
@@ -65,15 +72,18 @@ __all__ = [
     "DefaultAnalysisContext",
     "Evidence",
     "InMemorySubmissionRepository",
+    "InMemoryAnalysisRepository",
     "InMemorySubmissionSource",
     "IntakeRejected",
     "IntakeService",
+    "IdempotencyConflict",
     "JsonlSubmissionSource",
     "LengthAnalyzer",
     "RubricFeedback",
     "Submission",
     "SubmissionPair",
     "SimilarityScore",
+    "SQLiteAnalysisRepository",
     "SourceEvidence",
     "SubmissionSource",
     "TemplateAnalyzer",

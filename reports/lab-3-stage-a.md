@@ -25,9 +25,9 @@
   sync-вызовов и закрывает executor.
 - Добавлены `SlowAnalysisAdapter`, `SyncAnalysisAdapter` и пакетный CLI
   `analysis-jobs`.
-- Обновлён эксперимент лабораторной 2: измеряются wall time, throughput и
-  ошибки для последовательного и конкурентного запуска 20 задач с лимитом 3,
-  а также CPU workload последовательно и через process pool.
+- Добавлен отдельный benchmark лабораторной 3: измеряются wall time,
+  throughput и ошибки для последовательного и конкурентного запуска 20 задач
+  с лимитом 3, а также CPU workload последовательно и через process pool.
 
 ## Команды проверки
 

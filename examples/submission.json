@@ -1,0 +1,12 @@
+{
+  "submission_id": "sub-persistent-001",
+  "student_id": "student-demo",
+  "assignment_id": "py-intro-1",
+  "timestamp": "2026-09-01T10:15:00+03:00",
+  "text": "Функция суммы.",
+  "code": "def add(a, b):\n    return a + b\n",
+  "ai_declaration": {
+    "used": false,
+    "description": ""
+  }
+}

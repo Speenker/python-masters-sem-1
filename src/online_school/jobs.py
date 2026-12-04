@@ -42,6 +42,7 @@ class AnalysisJob:
     error_code: str | None = None
     error_message: str | None = None
     report: AnalysisReport | None = None
+    idempotency_key: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -58,7 +59,33 @@ class AnalysisJob:
             "error_code": self.error_code,
             "error_message": self.error_message,
             "report": self.report.to_dict() if self.report is not None else None,
+            "idempotency_key": self.idempotency_key,
         }
+
+
+def new_analysis_job(
+    submission: Submission,
+    analyzer_id: str,
+    config: object,
+    *,
+    idempotency_key: str,
+    job_id: str | None = None,
+) -> AnalysisJob:
+    """Создать новую запись постановки до передачи её репозиторию."""
+
+    if not idempotency_key.strip():
+        raise ValueError("idempotency_key не может быть пустым.")
+    return AnalysisJob(
+        job_id=job_id or str(uuid4()),
+        submission_id=submission.submission_id,
+        submission_hash=submission.content_hash,
+        analyzer_id=analyzer_id,
+        config_hash=_config_hash(config),
+        status=JobStatus.QUEUED,
+        attempt_no=1,
+        created_at=_now(),
+        idempotency_key=idempotency_key,
+    )
 
 
 class JobRejected(Exception):
@@ -187,6 +214,8 @@ class AnalysisExecutor:
         analyzer_id: str,
         config: object = None,
         job_id: str | None = None,
+        attempt_no: int = 1,
+        idempotency_key: str | None = None,
     ) -> AnalysisJob:
         """Поставить задание или явно отказать при переполнении очереди."""
 
@@ -208,8 +237,9 @@ class AnalysisExecutor:
             analyzer_id=analyzer_id,
             config_hash=_config_hash(config),
             status=JobStatus.QUEUED,
-            attempt_no=1,
+            attempt_no=attempt_no,
             created_at=created_at,
+            idempotency_key=idempotency_key,
         )
         self._jobs[job.job_id] = job
         self._submissions[job.job_id] = submission

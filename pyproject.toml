@@ -13,6 +13,7 @@ school-import = "online_school.cli:main"
 similarity-experiment = "online_school.experiments:main"
 analysis-jobs = "online_school.jobs_cli:main"
 analysis-benchmark = "online_school.job_benchmarks:main"
+analysis-state = "online_school.job_store_cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

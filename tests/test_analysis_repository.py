@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from online_school.analysis import AnalysisReport, RubricFeedback
+from online_school.analysis_repository import (
+    IdempotencyConflict,
+    InMemoryAnalysisRepository,
+    SQLiteAnalysisRepository,
+)
+from online_school.jobs import JobStatus, new_analysis_job
+from online_school.validation import validate_submission
+from tests.conftest import valid_payload
+
+
+def _report() -> AnalysisReport:
+    return AnalysisReport("length", "1.0", RubricFeedback(None, "ok"))
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def repository(request: pytest.FixtureRequest, tmp_path: Path):
+    if request.param == "memory":
+        repo = InMemoryAnalysisRepository()
+    else:
+        repo = SQLiteAnalysisRepository(tmp_path / "analysis.sqlite3")
+    yield repo
+    close = getattr(repo, "close", None)
+    if close is not None:
+        close()
+
+
+def test_repository_contract_saves_immutable_submission_and_report(
+    repository,
+    catalog,
+) -> None:
+    submission = validate_submission(valid_payload(), catalog)
+    repository.add(submission)
+    with pytest.raises(ValueError, match="уже есть"):
+        repository.add(submission)
+    changed_submission = validate_submission(
+        valid_payload(code="def add(a, b):\n    return 0\n"),
+        catalog,
+    )
+    with pytest.raises(ValueError, match="уже есть"):
+        repository.add(changed_submission)
+    assert repository.get(submission.submission_id) == submission
+    job = new_analysis_job(
+        submission,
+        "length",
+        {},
+        idempotency_key="analysis-1",
+    )
+    saved_job, created = repository.create_job(job)
+    assert created
+    repository.mark_running(saved_job.job_id, _now())
+    completed = replace(
+        saved_job,
+        status=JobStatus.SUCCEEDED,
+        started_at=_now(),
+        finished_at=_now(),
+        report=_report(),
+    )
+    repository.finish_job(completed)
+
+    assert repository.get(submission.submission_id) == submission
+    assert repository.get_job(saved_job.job_id).status is JobStatus.SUCCEEDED
+    assert repository.get_report(saved_job.job_id) == _report()
+
+
+def test_same_idempotency_key_returns_same_job_or_conflicts(repository, catalog) -> None:
+    submission = validate_submission(valid_payload(), catalog)
+    repository.add(submission)
+    first = new_analysis_job(
+        submission,
+        "length",
+        {},
+        idempotency_key="same-key",
+    )
+    created_job, created = repository.create_job(first)
+    repeated_job, repeated_created = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="same-key",
+        )
+    )
+
+    assert created
+    assert not repeated_created
+    assert repeated_job.job_id == created_job.job_id
+
+    changed_submission = validate_submission(
+        valid_payload(
+            submission_id="sub-002",
+            student_id="student-2",
+            code="def add(a, b):\n    return 0\n",
+        ),
+        catalog,
+    )
+    repository.add(changed_submission)
+    with pytest.raises(IdempotencyConflict):
+        repository.create_job(
+            new_analysis_job(
+                changed_submission,
+                "template",
+                {},
+                idempotency_key="same-key",
+            )
+        )
+
+
+def test_retry_after_failure_uses_new_key_and_increments_attempt(repository, catalog) -> None:
+    submission = validate_submission(valid_payload(), catalog)
+    repository.add(submission)
+    first, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="attempt-1",
+        )
+    )
+    repository.mark_running(first.job_id, _now())
+    repository.finish_job(
+        replace(
+            first,
+            status=JobStatus.FAILED,
+            finished_at=_now(),
+            error_code="adapter_error",
+            error_message="failed",
+        )
+    )
+
+    retry, created = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="attempt-2",
+        )
+    )
+    assert created
+    assert retry.attempt_no == 2
+    assert retry.job_id != first.job_id
+    assert repository.get_job(first.job_id).status is JobStatus.FAILED
+
+
+def test_sqlite_success_and_report_rollback_together(tmp_path: Path, catalog) -> None:
+    database = tmp_path / "rollback.sqlite3"
+    submission = validate_submission(valid_payload(), catalog)
+    repository = SQLiteAnalysisRepository(database)
+    repository.add(submission)
+    job, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="rollback-key",
+        )
+    )
+    repository.mark_running(job.job_id, _now())
+    repository._connection.execute(
+        """
+        CREATE TRIGGER reject_success
+        BEFORE UPDATE OF status ON jobs
+        WHEN NEW.status = 'succeeded'
+        BEGIN
+            SELECT RAISE(ABORT, 'forced completion failure');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced completion failure"):
+        repository.finish_job(
+            replace(
+                job,
+                status=JobStatus.SUCCEEDED,
+                finished_at=_now(),
+                report=_report(),
+            )
+        )
+
+    assert repository.get_job(job.job_id).status is JobStatus.RUNNING
+    assert repository.get_report(job.job_id) is None
+    repository.close()
+
+
+def test_sqlite_recovers_interrupted_job_and_persists_history(
+    tmp_path: Path,
+    catalog,
+) -> None:
+    database = tmp_path / "restart.sqlite3"
+    submission = validate_submission(valid_payload(), catalog)
+    repository = SQLiteAnalysisRepository(database)
+    repository.add(submission)
+    job, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="interrupted-key",
+        )
+    )
+    repository.mark_running(job.job_id, _now())
+    assert repository.recover_interrupted() == 0
+    assert repository.get_job(job.job_id).status is JobStatus.RUNNING
+    repository._connection.execute(
+        "UPDATE jobs SET owner_pid = 2147483647 WHERE job_id = ?",
+        (job.job_id,),
+    )
+    repository.close()
+
+    reopened = SQLiteAnalysisRepository(database)
+    assert reopened.recover_interrupted() == 1
+    recovered = reopened.get_job(job.job_id)
+    assert recovered.status is JobStatus.FAILED
+    assert recovered.error_code == "interrupted"
+    reopened.close()
