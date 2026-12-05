@@ -19,6 +19,7 @@ from online_school.analysis_repository import (
     AnalysisRepository,
     IdempotencyConflict,
     InMemoryAnalysisRepository,
+    JobAttempt,
     SQLiteAnalysisRepository,
 )
 from online_school.jsonl_import import import_jsonl, import_source
@@ -32,6 +33,17 @@ from online_school.jobs import (
 )
 from online_school.models import AiDeclaration, Submission
 from online_school.repository import InMemorySubmissionRepository
+from online_school.resilience import (
+    AnalysisExecutionError,
+    DiagnosticEvent,
+    DiagnosticSummary,
+    FailureKind,
+    PermanentAnalysisError,
+    RetryPolicy,
+    TransientAnalysisError,
+    execute_with_retries,
+    summarize_diagnostics,
+)
 from online_school.service import AcceptOutcome, IntakeService
 from online_school.similarity import (
     SimilarityScore,
@@ -62,6 +74,7 @@ __all__ = [
     "AnalysisReport",
     "AnalysisService",
     "AnalysisExecutor",
+    "AnalysisExecutionError",
     "AnalysisJob",
     "AnalysisRepository",
     "AiDeclaration",
@@ -70,7 +83,10 @@ __all__ = [
     "Analyzer",
     "AnalyzerRegistry",
     "DefaultAnalysisContext",
+    "DiagnosticEvent",
+    "DiagnosticSummary",
     "Evidence",
+    "FailureKind",
     "InMemorySubmissionRepository",
     "InMemoryAnalysisRepository",
     "InMemorySubmissionSource",
@@ -80,6 +96,7 @@ __all__ = [
     "JsonlSubmissionSource",
     "LengthAnalyzer",
     "RubricFeedback",
+    "RetryPolicy",
     "Submission",
     "SubmissionPair",
     "SimilarityScore",
@@ -87,12 +104,16 @@ __all__ = [
     "SourceEvidence",
     "SubmissionSource",
     "TemplateAnalyzer",
+    "PermanentAnalysisError",
+    "TransientAnalysisError",
     "JobRejected",
+    "JobAttempt",
     "JobStatus",
     "SlowAnalysisAdapter",
     "SyncAnalysisAdapter",
     "catalog_from_payload",
     "default_analyzer_registry",
+    "execute_with_retries",
     "import_jsonl",
     "import_source",
     "load_assignments",
@@ -105,5 +126,6 @@ __all__ = [
     "read_validate_features",
     "token_features",
     "timed",
+    "summarize_diagnostics",
     "validate_submission",
 ]

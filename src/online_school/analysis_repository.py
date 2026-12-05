@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, Protocol
@@ -30,6 +30,20 @@ class RepositoryIntegrityError(Exception):
     """Сохранённые данные противоречат инвариантам хранилища."""
 
 
+@dataclass(frozen=True, slots=True)
+class JobAttempt:
+    job_id: str
+    attempt_no: int
+    status: JobStatus
+    started_at: str
+    finished_at: str | None
+    duration_ms: int | None
+    error_code: str | None
+    diagnostic_report: AnalysisReport | None
+    correlation_id: str
+    analyzer_version: str
+
+
 class AnalysisRepository(Protocol):
     def get(self, submission_id: str) -> Submission | None: ...
 
@@ -39,15 +53,40 @@ class AnalysisRepository(Protocol):
 
     def create_job(self, job: AnalysisJob) -> tuple[AnalysisJob, bool]: ...
 
-    def mark_running(self, job_id: str, started_at: str) -> None: ...
+    def mark_running(
+        self,
+        job_id: str,
+        started_at: str,
+        *,
+        correlation_id: str = "",
+        analyzer_version: str = "unknown",
+    ) -> int: ...
 
-    def finish_job(self, job: AnalysisJob) -> None: ...
+    def finish_retryable_attempt(
+        self,
+        job: AnalysisJob,
+        finished_at: str,
+        duration_ms: int,
+    ) -> None: ...
+
+    def finish_job(
+        self,
+        job: AnalysisJob,
+        *,
+        duration_ms: int | None = None,
+    ) -> None: ...
 
     def get_job(self, job_id: str) -> AnalysisJob | None: ...
 
+    def list_jobs(self) -> tuple[AnalysisJob, ...]: ...
+
     def get_report(self, job_id: str) -> AnalysisReport | None: ...
 
+    def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]: ...
+
     def recover_interrupted(self) -> int: ...
+
+    def resume_interrupted(self, job_id: str) -> AnalysisJob: ...
 
 
 class InMemoryAnalysisRepository(InMemorySubmissionRepository):
@@ -58,6 +97,7 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
         self._jobs: dict[str, AnalysisJob] = {}
         self._idempotency_keys: dict[str, str] = {}
         self._reports: dict[str, AnalysisReport] = {}
+        self._attempts: dict[str, list[JobAttempt]] = {}
         self._lock = threading.RLock()
 
     def create_job(self, job: AnalysisJob) -> tuple[AnalysisJob, bool]:
@@ -78,25 +118,113 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
             self._idempotency_keys[key] = stored.job_id
             return self._copy_job(stored.job_id), True
 
-    def mark_running(self, job_id: str, started_at: str) -> None:
+    def mark_running(
+        self,
+        job_id: str,
+        started_at: str,
+        *,
+        correlation_id: str = "",
+        analyzer_version: str = "unknown",
+    ) -> int:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(f"Неизвестный job_id: {job_id}")
             if job.status is not JobStatus.QUEUED:
                 raise InvalidJobTransition(f"{job.status.value} -> running")
+            attempt_no = max(
+                job.attempt_no,
+                max((item.attempt_no for item in self._attempts.get(job_id, [])), default=0) + 1,
+            )
+            job.attempt_no = attempt_no
             job.status = JobStatus.RUNNING
             job.started_at = started_at
+            job.finished_at = None
+            self._attempts.setdefault(job_id, []).append(
+                JobAttempt(
+                    job_id,
+                    attempt_no,
+                    JobStatus.RUNNING,
+                    started_at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    correlation_id,
+                    analyzer_version,
+                )
+            )
+            return attempt_no
 
-    def finish_job(self, job: AnalysisJob) -> None:
+    def finish_retryable_attempt(
+        self,
+        job: AnalysisJob,
+        finished_at: str,
+        duration_ms: int,
+    ) -> None:
+        with self._lock:
+            stored = self._jobs.get(job.job_id)
+            if stored is None:
+                raise KeyError(f"Неизвестный job_id: {job.job_id}")
+            if (
+                stored.status is not JobStatus.RUNNING
+                or not job.retryable
+                or job.status not in {JobStatus.FAILED, JobStatus.TIMED_OUT}
+            ):
+                raise InvalidJobTransition("Повтор разрешён только после retryable ошибки.")
+            _finish_memory_attempt(
+                self._attempts[job.job_id],
+                job.attempt_no,
+                job.status,
+                finished_at,
+                duration_ms,
+                job.error_code,
+                None,
+            )
+            stored.status = JobStatus.QUEUED
+            stored.error_code = job.error_code
+            stored.error_message = job.error_message
+            stored.finished_at = None
+
+    def finish_job(
+        self,
+        job: AnalysisJob,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
         _validate_finished_job(job)
         with self._lock:
             stored = self._jobs.get(job.job_id)
             if stored is None:
                 raise KeyError(f"Неизвестный job_id: {job.job_id}")
+            if stored.status is job.status and stored.status not in {
+                JobStatus.QUEUED,
+                JobStatus.RUNNING,
+            }:
+                if (
+                    self._reports.get(job.job_id) == job.report
+                    and stored.error_code == job.error_code
+                ):
+                    return
+                raise InvalidJobTransition(
+                    f"Повторная запись расходится с итогом job «{job.job_id}»."
+                )
             if stored.status not in {JobStatus.QUEUED, JobStatus.RUNNING}:
                 raise InvalidJobTransition(f"{stored.status.value} -> {job.status.value}")
             _ensure_allowed_transition(stored.status, job.status)
+            attempts = self._attempts.get(job.job_id, [])
+            if attempts:
+                _finish_memory_attempt(
+                    attempts,
+                    job.attempt_no,
+                    job.status,
+                    job.finished_at,
+                    duration_ms
+                    if duration_ms is not None
+                    else _duration_between(job.started_at, job.finished_at),
+                    job.error_code,
+                    job.report,
+                )
             self._jobs[job.job_id] = replace(job)
             if job.report is not None:
                 self._reports[job.job_id] = job.report
@@ -111,6 +239,14 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
         with self._lock:
             return self._reports.get(job_id)
 
+    def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]:
+        with self._lock:
+            return tuple(self._attempts.get(job_id, ()))
+
+    def list_jobs(self) -> tuple[AnalysisJob, ...]:
+        with self._lock:
+            return tuple(self._copy_job(job_id) for job_id in self._jobs)
+
     def recover_interrupted(self) -> int:
         recovered = 0
         with self._lock:
@@ -120,8 +256,32 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
                     job.finished_at = _now()
                     job.error_code = "interrupted"
                     job.error_message = "Процесс завершился до окончания анализа."
+                    attempts = self._attempts.get(job.job_id, [])
+                    if attempts and attempts[-1].status is JobStatus.RUNNING:
+                        _finish_memory_attempt(
+                            attempts,
+                            attempts[-1].attempt_no,
+                            JobStatus.FAILED,
+                            job.finished_at,
+                            _duration_between(attempts[-1].started_at, job.finished_at),
+                            "interrupted",
+                            None,
+                        )
                     recovered += 1
         return recovered
+
+    def resume_interrupted(self, job_id: str) -> AnalysisJob:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"Неизвестный job_id: {job_id}")
+            if job.status is not JobStatus.FAILED or job.error_code != "interrupted":
+                raise InvalidJobTransition("Повторно поставить можно только interrupted job.")
+            job.status = JobStatus.QUEUED
+            job.finished_at = None
+            job.error_code = None
+            job.error_message = None
+            return self._copy_job(job_id)
 
     def _next_attempt(self, candidate: AnalysisJob) -> int:
         previous = [
@@ -261,25 +421,132 @@ class SQLiteAnalysisRepository:
             )
             return stored, True
 
-    def mark_running(self, job_id: str, started_at: str) -> None:
+    def mark_running(
+        self,
+        job_id: str,
+        started_at: str,
+        *,
+        correlation_id: str = "",
+        analyzer_version: str = "unknown",
+    ) -> int:
         with self._transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT status, attempt_no FROM jobs WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Неизвестный job_id: {job_id}")
+            if row["status"] != JobStatus.QUEUED.value:
+                raise InvalidJobTransition(f"{row['status']} -> running")
+            previous = connection.execute(
+                """
+                SELECT COALESCE(MAX(attempt_no), 0) AS previous_attempt
+                FROM job_attempts WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            attempt_no = max(
+                int(row["attempt_no"]),
+                int(previous["previous_attempt"]) + 1,
+            )
             cursor = connection.execute(
                 """
-                UPDATE jobs SET status = ?, started_at = ?, owner_pid = ?
+                UPDATE jobs SET status = ?, started_at = ?, owner_pid = ?,
+                    attempt_no = ?, error_code = NULL, error_message = NULL,
+                    finished_at = NULL
                 WHERE job_id = ? AND status = ?
                 """,
                 (
                     JobStatus.RUNNING.value,
                     started_at,
                     os.getpid(),
+                    attempt_no,
                     job_id,
                     JobStatus.QUEUED.value,
                 ),
             )
             if cursor.rowcount != 1:
                 self._raise_transition_error(job_id, JobStatus.RUNNING)
+            connection.execute(
+                """
+                INSERT INTO job_attempts (
+                    job_id, attempt_no, status, started_at,
+                    correlation_id, analyzer_version
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    attempt_no,
+                    JobStatus.RUNNING.value,
+                    started_at,
+                    correlation_id,
+                    analyzer_version,
+                ),
+            )
+            return attempt_no
 
-    def finish_job(self, job: AnalysisJob) -> None:
+    def finish_retryable_attempt(
+        self,
+        job: AnalysisJob,
+        finished_at: str,
+        duration_ms: int,
+    ) -> None:
+        if not job.retryable or job.status not in {
+            JobStatus.FAILED,
+            JobStatus.TIMED_OUT,
+        }:
+            raise InvalidJobTransition("Ошибка этой попытки не допускает повтора.")
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT status, attempt_no FROM jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Неизвестный job_id: {job.job_id}")
+            if row["status"] != JobStatus.RUNNING.value:
+                raise InvalidJobTransition(f"{row['status']} -> queued")
+            if int(row["attempt_no"]) != job.attempt_no:
+                raise InvalidJobTransition("Номер попытки не совпадает с текущим job.")
+            cursor = connection.execute(
+                """
+                UPDATE job_attempts
+                SET status = ?, finished_at = ?, duration_ms = ?, error_code = ?
+                WHERE job_id = ? AND attempt_no = ? AND status = ?
+                """,
+                (
+                    job.status.value,
+                    finished_at,
+                    duration_ms,
+                    job.error_code,
+                    job.job_id,
+                    job.attempt_no,
+                    JobStatus.RUNNING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidJobTransition("Текущая попытка не найдена или уже завершена.")
+            connection.execute(
+                """
+                UPDATE jobs SET status = ?, error_code = ?, error_message = ?,
+                    owner_pid = NULL, finished_at = NULL
+                WHERE job_id = ?
+                """,
+                (
+                    JobStatus.QUEUED.value,
+                    job.error_code,
+                    job.error_message,
+                    job.job_id,
+                ),
+            )
+
+    def finish_job(
+        self,
+        job: AnalysisJob,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
         _validate_finished_job(job)
         report_json = (
             json.dumps(
@@ -293,17 +560,54 @@ class SQLiteAnalysisRepository:
         )
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT status FROM jobs WHERE job_id = ?",
+                "SELECT status, attempt_no FROM jobs WHERE job_id = ?",
                 (job.job_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Неизвестный job_id: {job.job_id}")
             current_status = JobStatus(str(row["status"]))
+            if current_status is job.status and current_status not in {
+                JobStatus.QUEUED,
+                JobStatus.RUNNING,
+            }:
+                existing = self._load_job(job.job_id)
+                if (
+                    existing.report == job.report
+                    and existing.error_code == job.error_code
+                ):
+                    return
+                raise InvalidJobTransition(
+                    f"Повторная запись расходится с итогом job «{job.job_id}»."
+                )
             if current_status not in {JobStatus.QUEUED, JobStatus.RUNNING}:
                 raise InvalidJobTransition(
                     f"{current_status.value} -> {job.status.value}"
                 )
             _ensure_allowed_transition(current_status, job.status)
+            attempt_no = int(row["attempt_no"])
+            if attempt_no != job.attempt_no:
+                raise InvalidJobTransition("Номер попытки не совпадает с текущим job.")
+            attempt_cursor = connection.execute(
+                """
+                UPDATE job_attempts SET status = ?, finished_at = ?,
+                    duration_ms = ?, error_code = ?, diagnostic_report_json = ?
+                WHERE job_id = ? AND attempt_no = ? AND status = ?
+                """,
+                (
+                    job.status.value,
+                    job.finished_at,
+                    duration_ms
+                    if duration_ms is not None
+                    else _duration_between(job.started_at, job.finished_at),
+                    job.error_code,
+                    report_json,
+                    job.job_id,
+                    attempt_no,
+                    JobStatus.RUNNING.value,
+                ),
+            )
+            if attempt_cursor.rowcount != 1:
+                raise InvalidJobTransition("Текущая попытка не найдена или уже завершена.")
             if report_json is not None:
                 connection.execute(
                     "INSERT INTO reports (job_id, report_json) VALUES (?, ?)",
@@ -344,6 +648,46 @@ class SQLiteAnalysisRepository:
             ).fetchone()
             return _report_from_json(str(row["report_json"])) if row is not None else None
 
+    def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM job_attempts
+                WHERE job_id = ? ORDER BY attempt_no
+                """,
+                (job_id,),
+            ).fetchall()
+            return tuple(
+                JobAttempt(
+                    job_id=str(row["job_id"]),
+                    attempt_no=int(row["attempt_no"]),
+                    status=JobStatus(str(row["status"])),
+                    started_at=str(row["started_at"]),
+                    finished_at=row["finished_at"],
+                    duration_ms=row["duration_ms"],
+                    error_code=row["error_code"],
+                    diagnostic_report=(
+                        _report_from_json(str(row["diagnostic_report_json"]))
+                        if row["diagnostic_report_json"] is not None
+                        else None
+                    ),
+                    correlation_id=str(row["correlation_id"]),
+                    analyzer_version=str(row["analyzer_version"]),
+                )
+                for row in rows
+            )
+
+    def list_jobs(self) -> tuple[AnalysisJob, ...]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT jobs.*, reports.report_json
+                FROM jobs LEFT JOIN reports USING (job_id)
+                ORDER BY jobs.created_at, jobs.job_id
+                """
+            ).fetchall()
+            return tuple(self._job_from_row(row) for row in rows)
+
     def recover_interrupted(self) -> int:
         with self._transaction() as connection:
             rows = connection.execute(
@@ -360,6 +704,31 @@ class SQLiteAnalysisRepository:
             ]
             if not interrupted:
                 return 0
+            now = _now()
+            for job_id in interrupted:
+                attempt = connection.execute(
+                    """
+                    SELECT attempt_no, started_at FROM job_attempts
+                    WHERE job_id = ? AND status = ?
+                    """,
+                    (job_id, JobStatus.RUNNING.value),
+                ).fetchone()
+                if attempt is not None:
+                    connection.execute(
+                        """
+                        UPDATE job_attempts SET status = ?, finished_at = ?,
+                            duration_ms = ?, error_code = ?
+                        WHERE job_id = ? AND attempt_no = ?
+                        """,
+                        (
+                            JobStatus.FAILED.value,
+                            now,
+                            _duration_between(str(attempt["started_at"]), now),
+                            "interrupted",
+                            job_id,
+                            int(attempt["attempt_no"]),
+                        ),
+                    )
             connection.executemany(
                 """
                 UPDATE jobs SET status = ?, finished_at = ?, error_code = ?,
@@ -369,7 +738,7 @@ class SQLiteAnalysisRepository:
                 [
                     (
                         JobStatus.FAILED.value,
-                        _now(),
+                        now,
                         "interrupted",
                         "Процесс завершился до окончания анализа.",
                         job_id,
@@ -380,6 +749,28 @@ class SQLiteAnalysisRepository:
                 ],
             )
             return len(interrupted)
+
+    def resume_interrupted(self, job_id: str) -> AnalysisJob:
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE jobs SET status = ?, finished_at = NULL,
+                    error_code = NULL, error_message = NULL
+                WHERE job_id = ? AND status = ? AND error_code = ?
+                """,
+                (
+                    JobStatus.QUEUED.value,
+                    job_id,
+                    JobStatus.FAILED.value,
+                    "interrupted",
+                ),
+            )
+            if cursor.rowcount != 1:
+                self._raise_transition_error(job_id, JobStatus.QUEUED)
+        job = self.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Неизвестный job_id: {job_id}")
+        return job
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -420,6 +811,22 @@ class SQLiteAnalysisRepository:
                 CREATE TABLE IF NOT EXISTS reports (
                     job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
                     report_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS job_attempts (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                    attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('running', 'succeeded', 'failed',
+                                   'timed_out', 'cancelled')
+                    ),
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_ms INTEGER,
+                    error_code TEXT,
+                    diagnostic_report_json TEXT,
+                    correlation_id TEXT NOT NULL DEFAULT '',
+                    analyzer_version TEXT NOT NULL DEFAULT 'unknown',
+                    PRIMARY KEY (job_id, attempt_no)
                 );
                 CREATE TRIGGER IF NOT EXISTS succeeded_job_requires_report
                 BEFORE UPDATE OF status ON jobs
@@ -535,6 +942,39 @@ def _validate_finished_job(job: AnalysisJob) -> None:
         raise RepositoryIntegrityError("У завершённого задания нужна finished_at.")
 
 
+def _finish_memory_attempt(
+    attempts: list[JobAttempt],
+    attempt_no: int,
+    status: JobStatus,
+    finished_at: str,
+    duration_ms: int,
+    error_code: str | None,
+    diagnostic_report: AnalysisReport | None,
+) -> None:
+    for index, attempt in enumerate(attempts):
+        if attempt.attempt_no == attempt_no:
+            if attempt.status is not JobStatus.RUNNING:
+                raise InvalidJobTransition("Попытка уже завершена.")
+            attempts[index] = replace(
+                attempt,
+                status=status,
+                finished_at=finished_at,
+                duration_ms=duration_ms,
+                error_code=error_code,
+                diagnostic_report=diagnostic_report,
+            )
+            return
+    raise InvalidJobTransition("Текущая попытка не найдена.")
+
+
+def _duration_between(started_at: str | None, finished_at: str | None) -> int:
+    if started_at is None or finished_at is None:
+        return 0
+    start = datetime.fromisoformat(started_at)
+    finish = datetime.fromisoformat(finished_at)
+    return max(0, int((finish - start).total_seconds() * 1000))
+
+
 def _ensure_allowed_transition(
     current: JobStatus,
     target: JobStatus,
@@ -616,6 +1056,13 @@ def _windows_process_is_alive(pid: int) -> bool:
         wintypes.DWORD,
     )
     kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(
         process_query_limited_information,
         False,

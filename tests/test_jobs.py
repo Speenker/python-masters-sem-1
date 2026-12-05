@@ -6,13 +6,19 @@ import threading
 import pytest
 
 from online_school import (
+    AnalysisService,
+    AnalyzerRegistry,
     AnalysisExecutor,
     AnalysisReport,
+    DefaultAnalysisContext,
     JobRejected,
     JobStatus,
+    LengthAnalyzer,
     RubricFeedback,
     SlowAnalysisAdapter,
+    SyncAnalysisAdapter,
 )
+from online_school.resilience import PermanentAnalysisError
 from tests.conftest import valid_payload
 from online_school.validation import validate_submission
 
@@ -279,5 +285,61 @@ def test_cancelling_waiter_does_not_cancel_analysis(catalog) -> None:
             assert job.status is JobStatus.RUNNING
             release.set()
             assert (await executor.wait(job.job_id)).status is JobStatus.SUCCEEDED
+
+    asyncio.run(scenario())
+
+
+def test_failing_plugin_does_not_corrupt_other_submission(catalog) -> None:
+    class BrokenPlugin:
+        analyzer_id = "broken-plugin"
+        analyzer_version = "1.0"
+
+        def analyze(self, submission, context):
+            raise PermanentAnalysisError(
+                "plugin_invalid_input",
+                "private-token-must-not-be-persisted",
+            )
+
+    registry = AnalyzerRegistry()
+    registry.register("length", LengthAnalyzer)
+    registry.register("broken-plugin", BrokenPlugin)
+    service = AnalysisService(registry)
+
+    def analyze(submission, analyzer_id, cancellation):
+        assignment = catalog.get(submission.assignment_id)
+        assert assignment is not None
+        return service.analyze(
+            submission,
+            analyzer_id,
+            DefaultAnalysisContext(assignment),
+        )
+
+    async def scenario() -> None:
+        submission = validate_submission(valid_payload(), catalog)
+        async with AnalysisExecutor(
+            SyncAnalysisAdapter(analyze),
+            concurrency_limit=2,
+            queue_limit=2,
+            timeout_seconds=1,
+        ) as executor:
+            broken = await executor.submit(
+                submission,
+                analyzer_id="broken-plugin",
+            )
+            healthy = await executor.submit(
+                validate_submission(
+                    valid_payload(submission_id="healthy", student_id="healthy"),
+                    catalog,
+                ),
+                analyzer_id="length",
+            )
+            broken_result, healthy_result = await asyncio.gather(
+                executor.wait(broken.job_id),
+                executor.wait(healthy.job_id),
+            )
+            assert broken_result.status is JobStatus.FAILED
+            assert broken_result.retryable is False
+            assert "private-token" not in (broken_result.error_message or "")
+            assert healthy_result.status is JobStatus.SUCCEEDED
 
     asyncio.run(scenario())

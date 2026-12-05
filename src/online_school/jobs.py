@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ class AnalysisJob:
     error_message: str | None = None
     report: AnalysisReport | None = None
     idempotency_key: str | None = None
+    retryable: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -60,6 +62,7 @@ class AnalysisJob:
             "error_message": self.error_message,
             "report": self.report.to_dict() if self.report is not None else None,
             "idempotency_key": self.idempotency_key,
+            "retryable": self.retryable,
         }
 
 
@@ -338,10 +341,14 @@ class AnalysisExecutor:
                     job.status = JobStatus.TIMED_OUT
                     job.error_code = "timeout"
                     job.error_message = "Анализ превысил установленный тайм-аут."
+                    job.retryable = True
                 except Exception as exc:
                     job.status = JobStatus.FAILED
-                    job.error_code = "adapter_error"
-                    job.error_message = str(exc)
+                    job.error_code = _safe_error_code(
+                        getattr(exc, "error_code", "adapter_error")
+                    )
+                    job.error_message = "Адаптер завершил анализ с ошибкой."
+                    job.retryable = bool(getattr(exc, "retryable", False))
                 if job.status is JobStatus.RUNNING:
                     job.status = JobStatus.SUCCEEDED
         except asyncio.CancelledError:
@@ -380,3 +387,9 @@ def _now() -> str:
 def _config_hash(config: object) -> str:
     payload = json.dumps(config, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _safe_error_code(value: object) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", value):
+        return value
+    return "adapter_error"

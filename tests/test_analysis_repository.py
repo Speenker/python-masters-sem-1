@@ -11,6 +11,7 @@ from online_school.analysis import AnalysisReport, RubricFeedback
 from online_school.analysis_repository import (
     IdempotencyConflict,
     InMemoryAnalysisRepository,
+    InvalidJobTransition,
     SQLiteAnalysisRepository,
 )
 from online_school.jobs import JobStatus, new_analysis_job
@@ -70,10 +71,27 @@ def test_repository_contract_saves_immutable_submission_and_report(
         report=_report(),
     )
     repository.finish_job(completed)
+    repository.finish_job(
+        replace(completed, finished_at="2026-12-05T00:00:00+00:00")
+    )
+    with pytest.raises(InvalidJobTransition):
+        repository.finish_job(
+            replace(
+                completed,
+                report=AnalysisReport(
+                    "different",
+                    "1.0",
+                    RubricFeedback(None, "different"),
+                ),
+            )
+        )
 
     assert repository.get(submission.submission_id) == submission
     assert repository.get_job(saved_job.job_id).status is JobStatus.SUCCEEDED
     assert repository.get_report(saved_job.job_id) == _report()
+    attempts = repository.get_attempts(saved_job.job_id)
+    assert len(attempts) == 1
+    assert attempts[0].status is JobStatus.SUCCEEDED
 
 
 def test_same_idempotency_key_returns_same_job_or_conflicts(repository, catalog) -> None:
@@ -225,4 +243,122 @@ def test_sqlite_recovers_interrupted_job_and_persists_history(
     recovered = reopened.get_job(job.job_id)
     assert recovered.status is JobStatus.FAILED
     assert recovered.error_code == "interrupted"
+    assert reopened.get_report(job.job_id) is None
+    assert reopened.get_attempts(job.job_id)[0].error_code == "interrupted"
+    recovered = reopened.resume_interrupted(job.job_id)
+    attempt_no = reopened.mark_running(job.job_id, _now())
+    assert attempt_no == 2
+    completed = replace(
+        recovered,
+        status=JobStatus.SUCCEEDED,
+        attempt_no=attempt_no,
+        started_at=_now(),
+        finished_at=_now(),
+        report=_report(),
+    )
+    reopened.finish_job(completed)
+    assert reopened.get_job(job.job_id).status is JobStatus.SUCCEEDED
+    assert [attempt.status for attempt in reopened.get_attempts(job.job_id)] == [
+        JobStatus.FAILED,
+        JobStatus.SUCCEEDED,
+    ]
     reopened.close()
+
+
+def test_computed_result_before_save_can_be_recomputed_without_duplicate_report(
+    tmp_path: Path,
+    catalog,
+) -> None:
+    database = tmp_path / "compute-before-save.sqlite3"
+    submission = validate_submission(valid_payload(), catalog)
+    repository = SQLiteAnalysisRepository(database)
+    repository.add(submission)
+    job, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="compute-crash",
+        )
+    )
+    repository.mark_running(job.job_id, _now())
+
+    computed_but_not_saved = _report()
+    assert computed_but_not_saved == _report()
+    repository._connection.execute(
+        "UPDATE jobs SET owner_pid = 2147483647 WHERE job_id = ?",
+        (job.job_id,),
+    )
+    repository.close()
+
+    recovered_repository = SQLiteAnalysisRepository(database)
+    assert recovered_repository.recover_interrupted() == 1
+    interrupted = recovered_repository.get_job(job.job_id)
+    assert interrupted.status is JobStatus.FAILED
+    assert recovered_repository.get_report(job.job_id) is None
+
+    queued = recovered_repository.resume_interrupted(job.job_id)
+    next_attempt = recovered_repository.mark_running(job.job_id, _now())
+    recomputed = _report()
+    recovered_repository.finish_job(
+        replace(
+            queued,
+            status=JobStatus.SUCCEEDED,
+            attempt_no=next_attempt,
+            started_at=_now(),
+            finished_at=_now(),
+            report=recomputed,
+        )
+    )
+    assert recovered_repository.get_report(job.job_id) == recomputed
+    assert len(recovered_repository.get_attempts(job.job_id)) == 2
+    recovered_repository.close()
+
+
+def test_saved_result_before_acknowledgement_is_idempotent(
+    tmp_path: Path,
+    catalog,
+) -> None:
+    database = tmp_path / "save-before-ack.sqlite3"
+    submission = validate_submission(valid_payload(), catalog)
+    repository = SQLiteAnalysisRepository(database)
+    repository.add(submission)
+    job, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="saved-before-ack",
+        )
+    )
+    repository.mark_running(job.job_id, _now())
+    completed = replace(
+        job,
+        status=JobStatus.SUCCEEDED,
+        started_at=_now(),
+        finished_at=_now(),
+        report=_report(),
+    )
+
+    repository.finish_job(completed)
+    repository.finish_job(
+        replace(completed, finished_at="2026-12-05T00:00:00+00:00")
+    )
+    duplicate, created = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="saved-before-ack",
+        )
+    )
+
+    assert not created
+    assert duplicate.job_id == job.job_id
+    assert repository.get_report(job.job_id) == _report()
+    assert len(repository.get_attempts(job.job_id)) == 1
+    assert repository._connection.execute(
+        "SELECT COUNT(*) FROM reports WHERE job_id = ?",
+        (job.job_id,),
+    ).fetchone()[0] == 1
+    repository.close()
