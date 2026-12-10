@@ -13,6 +13,7 @@ from online_school.analysis_repository import (
     InMemoryAnalysisRepository,
     InvalidJobTransition,
     SQLiteAnalysisRepository,
+    TeacherOutcome,
 )
 from online_school.jobs import JobStatus, new_analysis_job
 from online_school.validation import validate_submission
@@ -92,6 +93,54 @@ def test_repository_contract_saves_immutable_submission_and_report(
     attempts = repository.get_attempts(saved_job.job_id)
     assert len(attempts) == 1
     assert attempts[0].status is JobStatus.SUCCEEDED
+
+
+def test_teacher_decisions_are_validated_and_append_only(repository, catalog) -> None:
+    submission = validate_submission(valid_payload(), catalog)
+    repository.add(submission)
+    job, _ = repository.create_job(
+        new_analysis_job(
+            submission,
+            "length",
+            {},
+            idempotency_key="teacher-review",
+        )
+    )
+    repository.mark_running(job.job_id, _now())
+    repository.finish_job(
+        replace(
+            job,
+            status=JobStatus.SUCCEEDED,
+            started_at=_now(),
+            finished_at=_now(),
+            report=_report(),
+        )
+    )
+
+    with pytest.raises(ValueError, match="непустое rationale"):
+        repository.add_teacher_decision(
+            job.job_id,
+            "teacher-1",
+            TeacherOutcome.POLICY_VIOLATION,
+            "  ",
+        )
+
+    first = repository.add_teacher_decision(
+        job.job_id,
+        "teacher-1",
+        TeacherOutcome.NEEDS_CLARIFICATION,
+        "Попросить пояснить использование шаблона.",
+    )
+    second = repository.add_teacher_decision(
+        job.job_id,
+        "teacher-2",
+        TeacherOutcome.POLICY_VIOLATION,
+        "Не указано происхождение части решения.",
+    )
+
+    assert first.decision_id != second.decision_id
+    assert first.report_id == second.report_id == job.job_id
+    assert repository.get_teacher_decisions(job.job_id) == (first, second)
 
 
 def test_same_idempotency_key_returns_same_job_or_conflicts(repository, catalog) -> None:
@@ -362,3 +411,74 @@ def test_saved_result_before_acknowledgement_is_idempotent(
         (job.job_id,),
     ).fetchone()[0] == 1
     repository.close()
+
+
+def test_sqlite_backup_and_restore_preserve_history_and_replace_target(
+    tmp_path: Path,
+    catalog,
+) -> None:
+    source_database = tmp_path / "source.sqlite3"
+    backup_file = tmp_path / "backups" / "analysis.sqlite3"
+    target_database = tmp_path / "target.sqlite3"
+    submission = validate_submission(valid_payload(), catalog)
+
+    with SQLiteAnalysisRepository(source_database) as source:
+        source.add(submission)
+        job, _ = source.create_job(
+            new_analysis_job(
+                submission,
+                "length",
+                {},
+                idempotency_key="backup-job",
+            )
+        )
+        source.mark_running(job.job_id, _now())
+        source.finish_job(
+            replace(
+                job,
+                status=JobStatus.SUCCEEDED,
+                started_at=_now(),
+                finished_at=_now(),
+                report=_report(),
+            )
+        )
+        decision = source.add_teacher_decision(
+            job.job_id,
+            "teacher-1",
+            TeacherOutcome.NEEDS_CLARIFICATION,
+            "Уточнить использование шаблона.",
+        )
+        source.backup_to(backup_file)
+
+    target_only = validate_submission(
+        valid_payload(submission_id="target-only", student_id="target-student"),
+        catalog,
+    )
+    with SQLiteAnalysisRepository(target_database) as target:
+        target.add(target_only)
+        restored_from = target.restore_from(backup_file)
+
+        assert restored_from == backup_file.resolve()
+        assert target.get(submission.submission_id) == submission
+        assert target.get(target_only.submission_id) is None
+        assert target.get_job(job.job_id).status is JobStatus.SUCCEEDED
+        assert target.get_report(job.job_id) == _report()
+        attempts = target.get_attempts(job.job_id)
+        assert len(attempts) == 1
+        assert attempts[0].status is JobStatus.SUCCEEDED
+        assert target.get_teacher_decisions(job.job_id) == (decision,)
+
+
+def test_sqlite_restore_rejects_invalid_backup_without_changing_database(
+    tmp_path: Path,
+    catalog,
+) -> None:
+    invalid_backup = tmp_path / "invalid.sqlite3"
+    invalid_backup.write_text("not a SQLite database", encoding="utf-8")
+    submission = validate_submission(valid_payload(), catalog)
+
+    with SQLiteAnalysisRepository(tmp_path / "target.sqlite3") as repository:
+        repository.add(submission)
+        with pytest.raises(sqlite3.DatabaseError):
+            repository.restore_from(invalid_backup)
+        assert repository.get(submission.submission_id) == submission

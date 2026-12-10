@@ -24,7 +24,9 @@ from online_school.analysis import (
 )
 from online_school.analysis_repository import (
     IdempotencyConflict,
+    RepositoryIntegrityError,
     SQLiteAnalysisRepository,
+    TeacherOutcome,
 )
 from online_school.catalog import AssignmentCatalog, CatalogError, load_assignments
 from online_school.errors import IntakeRejected
@@ -87,12 +89,55 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("job_id")
     report.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
 
+    student_report = commands.add_parser(
+        "student-report",
+        help="Показать отчёты только указанного студента.",
+    )
+    student_report.add_argument("submission_id")
+    student_report.add_argument("--student-id", required=True)
+    student_report.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
+
+    teacher_decision = commands.add_parser(
+        "teacher-decision",
+        help="Сохранить отдельное решение преподавателя по отчёту.",
+    )
+    teacher_decision.add_argument("report_id")
+    teacher_decision.add_argument("--teacher-id", required=True)
+    teacher_decision.add_argument(
+        "--outcome",
+        required=True,
+        choices=[outcome.value for outcome in TeacherOutcome],
+    )
+    teacher_decision.add_argument("--rationale", default="")
+    teacher_decision.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
+
+    teacher_decisions = commands.add_parser(
+        "teacher-decisions",
+        help="Показать историю решений преподавателей по отчёту.",
+    )
+    teacher_decisions.add_argument("report_id")
+    teacher_decisions.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
+
     diagnostics = commands.add_parser(
         "diagnostics",
         help="Показать безопасный диагностический отчёт.",
     )
     diagnostics.add_argument("--job-id")
     diagnostics.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
+
+    backup = commands.add_parser(
+        "backup",
+        help="Создать проверенную резервную копию базы SQLite.",
+    )
+    backup.add_argument("destination", type=Path)
+    backup.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
+
+    restore = commands.add_parser(
+        "restore",
+        help="Восстановить базу SQLite из резервной копии.",
+    )
+    restore.add_argument("source", type=Path)
+    restore.add_argument("--database", "-d", type=Path, default=Path("data/analysis.sqlite3"))
     return parser
 
 
@@ -110,7 +155,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if str(args.database) != ":memory:":
             args.database.parent.mkdir(parents=True, exist_ok=True)
         with SQLiteAnalysisRepository(args.database) as repository:
+            if args.command == "restore":
+                source = repository.restore_from(args.source)
+                recovered = repository.recover_interrupted()
+                _print_json(
+                    {
+                        "status": "restored",
+                        "source": str(source),
+                        "database": str(args.database),
+                        "recovered_jobs": recovered,
+                    }
+                )
+                return 0
             repository.recover_interrupted()
+            if args.command == "backup":
+                destination = repository.backup_to(args.destination)
+                _print_json(
+                    {
+                        "status": "backed_up",
+                        "database": str(args.database),
+                        "backup": str(destination),
+                    }
+                )
+                return 0
             if args.command == "submit":
                 return _submit(args, repository)
             if args.command == "analyze":
@@ -121,8 +188,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _status(args, repository)
             if args.command == "report":
                 return _report(args, repository)
+            if args.command == "student-report":
+                return _student_report(args, repository)
+            if args.command == "teacher-decision":
+                return _teacher_decision(args, repository)
+            if args.command == "teacher-decisions":
+                return _teacher_decisions(args, repository)
             return _diagnostics(args, repository)
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, RepositoryIntegrityError, ValueError) as exc:
         print(f"Ошибка хранилища: {exc}", file=sys.stderr)
         return 2
 
@@ -547,6 +620,75 @@ def _report(args: argparse.Namespace, repository: SQLiteAnalysisRepository) -> i
         )
         return 1
     _print_json(report.to_dict())
+    return 0
+
+
+def _student_report(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> int:
+    submission = repository.get(args.submission_id)
+    if submission is None or submission.student_id != args.student_id:
+        _print_json({"status": "not_found", "error_code": "submission_not_found"})
+        return 2
+    reports = []
+    for job in repository.list_jobs():
+        if job.submission_id != submission.submission_id:
+            continue
+        report = repository.get_report(job.job_id)
+        if report is not None:
+            reports.append({"report_id": job.job_id, "report": report.to_dict()})
+    _print_json(
+        {
+            "status": "available" if reports else "unavailable",
+            "submission_id": submission.submission_id,
+            "reports": reports,
+        }
+    )
+    return 0 if reports else 1
+
+
+def _teacher_decision(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> int:
+    try:
+        decision = repository.add_teacher_decision(
+            args.report_id,
+            args.teacher_id,
+            TeacherOutcome(args.outcome),
+            args.rationale,
+        )
+    except KeyError:
+        _print_json({"status": "not_found", "error_code": "report_not_found"})
+        return 2
+    except ValueError as exc:
+        _print_json(
+            {
+                "status": "rejected",
+                "error_code": "invalid_teacher_decision",
+                "error": str(exc),
+            }
+        )
+        return 1
+    _print_json({"status": "saved", "decision": decision.to_dict()})
+    return 0
+
+
+def _teacher_decisions(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> int:
+    if repository.get_report(args.report_id) is None:
+        _print_json({"status": "not_found", "error_code": "report_not_found"})
+        return 2
+    decisions = repository.get_teacher_decisions(args.report_id)
+    _print_json(
+        {
+            "report_id": args.report_id,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+    )
     return 0
 
 

@@ -289,3 +289,221 @@ def test_cli_resume_recovers_interrupted_sqlite_job(
             JobStatus.FAILED,
             JobStatus.SUCCEEDED,
         ]
+
+
+def test_cli_backup_and_restore_preserve_submission_job_and_report(
+    tmp_path: Path,
+) -> None:
+    assignments = EXAMPLES / "assignments.json"
+    source_database = tmp_path / "source.sqlite3"
+    backup_file = tmp_path / "backups" / "analysis.sqlite3"
+    target_database = tmp_path / "target.sqlite3"
+
+    source_submission_file = tmp_path / "source-submission.json"
+    source_submission_file.write_text(
+        json.dumps(valid_payload(), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = _run_cli(
+        "submit",
+        str(source_submission_file),
+        "--assignments",
+        str(assignments),
+        "--database",
+        str(source_database),
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    analyzed = _run_cli(
+        "analyze",
+        "sub-001",
+        "--assignments",
+        str(assignments),
+        "--idempotency-key",
+        "backup-analysis",
+        "--database",
+        str(source_database),
+    )
+    assert analyzed.returncode == 0, analyzed.stderr
+    job_id = json.loads(analyzed.stdout)["job"]["job_id"]
+
+    backed_up = _run_cli(
+        "backup",
+        str(backup_file),
+        "--database",
+        str(source_database),
+    )
+    assert backed_up.returncode == 0, backed_up.stderr
+    assert json.loads(backed_up.stdout)["status"] == "backed_up"
+    assert backup_file.is_file()
+
+    target_submission_file = tmp_path / "target-submission.json"
+    target_submission_file.write_text(
+        json.dumps(
+            valid_payload(
+                submission_id="target-only",
+                student_id="target-student",
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    target_submitted = _run_cli(
+        "submit",
+        str(target_submission_file),
+        "--assignments",
+        str(assignments),
+        "--database",
+        str(target_database),
+    )
+    assert target_submitted.returncode == 0, target_submitted.stderr
+
+    restored = _run_cli(
+        "restore",
+        str(backup_file),
+        "--database",
+        str(target_database),
+    )
+    assert restored.returncode == 0, restored.stderr
+    assert json.loads(restored.stdout)["status"] == "restored"
+    with SQLiteAnalysisRepository(target_database) as repository:
+        assert repository.get("sub-001") is not None
+        assert repository.get("target-only") is None
+        assert repository.get_job(job_id).status is JobStatus.SUCCEEDED
+        assert repository.get_report(job_id) is not None
+
+    restored_status = _run_cli("status", job_id, "--database", str(target_database))
+    assert restored_status.returncode == 0, restored_status.stderr
+    assert json.loads(restored_status.stdout)["status"] == "succeeded"
+
+
+def test_cli_manual_teacher_decision_history_and_student_report(
+    tmp_path: Path,
+) -> None:
+    assignments = EXAMPLES / "assignments.json"
+    database = tmp_path / "teacher-review.sqlite3"
+    submission_file = tmp_path / "submission.json"
+    submission_file.write_text(
+        json.dumps(
+            valid_payload(
+                ai_declaration={
+                    "used": True,
+                    "description": "Использовал помощника для пояснения условий.",
+                },
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    submitted = _run_cli(
+        "submit",
+        str(submission_file),
+        "--assignments",
+        str(assignments),
+        "--database",
+        str(database),
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    with SQLiteAnalysisRepository(database) as repository:
+        saved_submission = repository.get("sub-001")
+        assert saved_submission is not None
+        assert saved_submission.ai_declaration.used is True
+    analyzed = _run_cli(
+        "analyze",
+        "sub-001",
+        "--assignments",
+        str(assignments),
+        "--idempotency-key",
+        "teacher-review-analysis",
+        "--database",
+        str(database),
+    )
+    assert analyzed.returncode == 0, analyzed.stderr
+    job_id = json.loads(analyzed.stdout)["job"]["job_id"]
+
+    teacher_report = _run_cli("report", job_id, "--database", str(database))
+    assert teacher_report.returncode == 0, teacher_report.stderr
+    assert json.loads(teacher_report.stdout)["analyzer_id"] == "length"
+
+    before_review = _run_cli(
+        "teacher-decisions",
+        job_id,
+        "--database",
+        str(database),
+    )
+    assert before_review.returncode == 0, before_review.stderr
+    assert json.loads(before_review.stdout)["decisions"] == []
+
+    rejected_decision = _run_cli(
+        "teacher-decision",
+        job_id,
+        "--teacher-id",
+        "teacher-1",
+        "--outcome",
+        "policy_violation",
+        "--database",
+        str(database),
+    )
+    assert rejected_decision.returncode == 1
+    assert json.loads(rejected_decision.stdout)["error_code"] == (
+        "invalid_teacher_decision"
+    )
+
+    for teacher_id, outcome, rationale in (
+        ("teacher-1", "needs_clarification", "Попросить пояснение."),
+        ("teacher-2", "no_issue", ""),
+    ):
+        saved = _run_cli(
+            "teacher-decision",
+            job_id,
+            "--teacher-id",
+            teacher_id,
+            "--outcome",
+            outcome,
+            "--rationale",
+            rationale,
+            "--database",
+            str(database),
+        )
+        assert saved.returncode == 0, saved.stderr
+
+    history = _run_cli(
+        "teacher-decisions",
+        job_id,
+        "--database",
+        str(database),
+    )
+    assert history.returncode == 0, history.stderr
+    decisions = json.loads(history.stdout)["decisions"]
+    assert [decision["outcome"] for decision in decisions] == [
+        "needs_clarification",
+        "no_issue",
+    ]
+
+    own_report = _run_cli(
+        "student-report",
+        "sub-001",
+        "--student-id",
+        "student-1",
+        "--database",
+        str(database),
+    )
+    assert own_report.returncode == 0, own_report.stderr
+    student_data = json.loads(own_report.stdout)
+    assert student_data["status"] == "available"
+    assert student_data["reports"][0]["report_id"] == job_id
+    assert "decision" not in student_data
+    assert "code" not in student_data
+
+    another_student = _run_cli(
+        "student-report",
+        "sub-001",
+        "--student-id",
+        "student-other",
+        "--database",
+        str(database),
+    )
+    assert another_student.returncode == 2
+    assert json.loads(another_student.stdout)["error_code"] == (
+        "submission_not_found"
+    )

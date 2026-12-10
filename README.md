@@ -237,3 +237,124 @@ CLI незавершённое задание считается прерван�
 Восстановление — локальный startup-проход по PID-владельцу задания; это не
 распределённая очередь и не защита от PID reuse. Несколько экземпляров CLI
 не координируют общий лимит конкурентности.
+
+## Лабораторная 4, финальный этап: упаковка и восстановление SQLite
+
+### Plugin API
+
+Плагин устанавливается в то же окружение, что и `online-school`, и объявляет
+entry point группы `online_school.analyzers`. Значением entry point служит
+фабрика или класс анализатора; имя entry point становится `analyzer_id`.
+
+```python
+from online_school.analysis import (
+    AnalysisContext,
+    AnalysisReport,
+    RubricFeedback,
+)
+from online_school.models import Submission
+
+
+class ExampleAnalyzer:
+    analyzer_id = "example"
+    analyzer_version = "1.0"
+
+    def analyze(
+        self,
+        submission: Submission,
+        context: AnalysisContext,
+    ) -> AnalysisReport:
+        return AnalysisReport(
+            self.analyzer_id,
+            self.analyzer_version,
+            RubricFeedback(None, "Проверка завершена."),
+        )
+```
+
+```toml
+[project.entry-points."online_school.analyzers"]
+example = "example_plugin:ExampleAnalyzer"
+```
+
+Временные ошибки зависимости плагин обозначает `TransientAnalysisError`,
+постоянные — `PermanentAnalysisError`. Не включайте исходный текст сдачи или
+ответ внешнего сервиса в сообщение исключения.
+
+### Резервное копирование и восстановление
+
+```powershell
+.\.venv\Scripts\analysis-state backup data\analysis-backup.sqlite3 --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state restore data\analysis-backup.sqlite3 --database data\analysis.sqlite3
+```
+
+`backup` создаёт проверенную копию через SQLite backup API и атомарно заменяет
+файл назначения. `restore` проверяет целостность, обязательные таблицы и
+внешние ключи копии перед восстановлением. Восстановление заменяет содержимое
+целевой базы; остановите другие процессы, которые могут в неё писать, и
+сохраните отдельную резервную копию текущего файла перед операцией.
+
+### Сборка wheel и проверка CLI в чистом окружении
+
+Из корня репозитория:
+
+```powershell
+python -m pip wheel --no-deps --wheel-dir dist .
+python -m venv .venv-release-check
+.\.venv-release-check\Scripts\python -m pip install --no-deps dist\online_school-1.0.0-py3-none-any.whl
+.\.venv-release-check\Scripts\analysis-state --help
+.\.venv-release-check\Scripts\school-import --help
+```
+
+Wheel не требует runtime-зависимостей вне стандартной библиотеки Python.
+После проверки временное окружение и каталог `dist` можно удалить; их не нужно
+добавлять в репозиторий.
+
+### Ручное решение преподавателя и отчёт студента
+
+После успешного анализа преподаватель читает результат командой `report`,
+затем явно сохраняет своё решение. Каждая команда добавляет отдельное
+неизменяемое решение; история доступна по `report_id`:
+
+```powershell
+.\.venv\Scripts\analysis-state report "<JOB_ID>" --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state teacher-decision "<JOB_ID>" --teacher-id teacher-1 --outcome needs_clarification --rationale "Попросить пояснить использование шаблона." --database data\analysis.sqlite3
+.\.venv\Scripts\analysis-state teacher-decisions "<JOB_ID>" --database data\analysis.sqlite3
+```
+
+Допустимые `--outcome`: `no_issue`, `needs_clarification` и
+`policy_violation`. Для `policy_violation` обязательно непустое `--rationale`.
+Анализатор не создаёт решение и не выводит его из score.
+
+Студент получает собственные результаты по `submission_id` и проверяемому
+`student_id`:
+
+```powershell
+.\.venv\Scripts\analysis-state student-report sub-persistent-001 --student-id student-demo --database data\analysis.sqlite3
+```
+
+Команда возвращает только отчёты, связанные с этой сдачей, и не выдаёт историю
+решений преподавателей. Проверка `student_id` в локальном CLI не является
+аутентификацией или границей безопасности; этот интерфейс предназначен для
+демонстрации учебного сценария, а не для удалённого пользовательского доступа.
+
+### Схема сохранённых данных и переходы job
+
+SQLite хранит `submissions` (неизменяемые сдачи и AI-декларации), `jobs`
+(параметры, статус и ключ идемпотентности), `job_attempts` (история попыток),
+`reports` (не более одного канонического отчёта на job) и
+`teacher_decisions` (добавляемая история ручных решений с внешним ключом на
+отчёт). Запись итогового отчёта и успешного статуса выполняется одной
+транзакцией.
+
+Основной путь job: `queued -> running -> succeeded|failed|timed_out|cancelled`.
+Повторяемая временная ошибка завершает запись попытки как `failed` или
+`timed_out` и возвращает job в `queued`; следующая попытка получает новый
+`attempt_no`. При старте CLI потерянное задание становится `failed` с
+`error_code=interrupted`; `resume` переводит его в `queued`, не удаляя старые
+попытки. Неизвестные ошибки не повторяются автоматически.
+
+Полный сценарий приёмки: отправить сдачу с AI-декларацией через `submit`,
+проанализировать через `analyze`, прочитать основания через `report`,
+сохранить ручное решение через `teacher-decision` и показать результат
+владельцу через `student-report`. Попробуйте также запросить отчёт с чужим
+`student_id`: команда не должна раскрыть результат.

@@ -21,6 +21,8 @@ from online_school.analysis_repository import (
     InMemoryAnalysisRepository,
     JobAttempt,
     SQLiteAnalysisRepository,
+    TeacherDecision,
+    TeacherOutcome,
 )
 from online_school.jsonl_import import import_jsonl, import_source
 from online_school.jobs import (
@@ -66,7 +68,7 @@ from online_school.sources import (
 from online_school.timing import timed
 from online_school.validation import validate_submission
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "AcceptOutcome",
@@ -109,6 +111,8 @@ __all__ = [
     "JobRejected",
     "JobAttempt",
     "JobStatus",
+    "TeacherDecision",
+    "TeacherOutcome",
     "SlowAnalysisAdapter",
     "SyncAnalysisAdapter",
     "catalog_from_payload",

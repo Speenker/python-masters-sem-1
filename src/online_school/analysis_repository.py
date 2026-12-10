@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Generator, Protocol
+from uuid import uuid4
 
 from online_school.analysis import AnalysisReport, Evidence, RubricFeedback
 from online_school.jobs import AnalysisJob, JobStatus
@@ -42,6 +45,32 @@ class JobAttempt:
     diagnostic_report: AnalysisReport | None
     correlation_id: str
     analyzer_version: str
+
+
+class TeacherOutcome(StrEnum):
+    NO_ISSUE = "no_issue"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    POLICY_VIOLATION = "policy_violation"
+
+
+@dataclass(frozen=True, slots=True)
+class TeacherDecision:
+    decision_id: str
+    report_id: str
+    teacher_id: str
+    outcome: TeacherOutcome
+    rationale: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "decision_id": self.decision_id,
+            "report_id": self.report_id,
+            "teacher_id": self.teacher_id,
+            "outcome": self.outcome.value,
+            "rationale": self.rationale,
+            "created_at": self.created_at,
+        }
 
 
 class AnalysisRepository(Protocol):
@@ -82,6 +111,16 @@ class AnalysisRepository(Protocol):
 
     def get_report(self, job_id: str) -> AnalysisReport | None: ...
 
+    def add_teacher_decision(
+        self,
+        report_id: str,
+        teacher_id: str,
+        outcome: TeacherOutcome,
+        rationale: str,
+    ) -> TeacherDecision: ...
+
+    def get_teacher_decisions(self, report_id: str) -> tuple[TeacherDecision, ...]: ...
+
     def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]: ...
 
     def recover_interrupted(self) -> int: ...
@@ -97,6 +136,7 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
         self._jobs: dict[str, AnalysisJob] = {}
         self._idempotency_keys: dict[str, str] = {}
         self._reports: dict[str, AnalysisReport] = {}
+        self._teacher_decisions: dict[str, list[TeacherDecision]] = {}
         self._attempts: dict[str, list[JobAttempt]] = {}
         self._lock = threading.RLock()
 
@@ -239,6 +279,32 @@ class InMemoryAnalysisRepository(InMemorySubmissionRepository):
         with self._lock:
             return self._reports.get(job_id)
 
+    def add_teacher_decision(
+        self,
+        report_id: str,
+        teacher_id: str,
+        outcome: TeacherOutcome,
+        rationale: str,
+    ) -> TeacherDecision:
+        decision = _new_teacher_decision(
+            report_id,
+            teacher_id,
+            outcome,
+            rationale,
+        )
+        with self._lock:
+            if report_id not in self._reports:
+                raise KeyError(f"Неизвестный report_id: {report_id}")
+            self._teacher_decisions.setdefault(report_id, []).append(decision)
+        return decision
+
+    def get_teacher_decisions(
+        self,
+        report_id: str,
+    ) -> tuple[TeacherDecision, ...]:
+        with self._lock:
+            return tuple(self._teacher_decisions.get(report_id, ()))
+
     def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]:
         with self._lock:
             return tuple(self._attempts.get(job_id, ()))
@@ -300,6 +366,9 @@ class SQLiteAnalysisRepository:
     """SQLite-репозиторий сдач, заданий и отчётов."""
 
     def __init__(self, database: str | Path) -> None:
+        self._database_path = (
+            None if str(database) == ":memory:" else Path(database).resolve()
+        )
         self._connection = sqlite3.connect(
             str(database),
             timeout=5.0,
@@ -314,6 +383,52 @@ class SQLiteAnalysisRepository:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+    def backup_to(self, destination: str | Path) -> Path:
+        target = Path(destination).absolute()
+        if _same_database_path(target, self._database_path):
+            raise ValueError("Путь резервной копии совпадает с текущей базой.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        os.close(file_descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            backup_connection = sqlite3.connect(str(temporary_path), timeout=5.0)
+            try:
+                with self._lock:
+                    self._connection.backup(backup_connection)
+                _validate_database_integrity(backup_connection)
+            finally:
+                backup_connection.close()
+            os.replace(temporary_path, target)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+        return target
+
+    def restore_from(self, source: str | Path) -> Path:
+        source_path = Path(source).resolve(strict=True)
+        if not source_path.is_file():
+            raise ValueError("Резервная копия должна быть файлом SQLite.")
+        if _same_database_path(source_path, self._database_path):
+            raise ValueError("Источник совпадает с текущей базой данных.")
+
+        source_connection = sqlite3.connect(
+            f"{source_path.as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        try:
+            _validate_database_integrity(source_connection)
+            with self._lock:
+                source_connection.backup(self._connection)
+                _validate_database_integrity(self._connection)
+        finally:
+            source_connection.close()
+        return source_path
 
     def __enter__(self) -> SQLiteAnalysisRepository:
         return self
@@ -648,6 +763,71 @@ class SQLiteAnalysisRepository:
             ).fetchone()
             return _report_from_json(str(row["report_json"])) if row is not None else None
 
+    def add_teacher_decision(
+        self,
+        report_id: str,
+        teacher_id: str,
+        outcome: TeacherOutcome,
+        rationale: str,
+    ) -> TeacherDecision:
+        decision = _new_teacher_decision(
+            report_id,
+            teacher_id,
+            outcome,
+            rationale,
+        )
+        with self._transaction() as connection:
+            report = connection.execute(
+                "SELECT 1 FROM reports WHERE job_id = ?",
+                (report_id,),
+            ).fetchone()
+            if report is None:
+                raise KeyError(f"Неизвестный report_id: {report_id}")
+            connection.execute(
+                """
+                INSERT INTO teacher_decisions (
+                    decision_id, report_id, teacher_id, outcome, rationale,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision.decision_id,
+                    decision.report_id,
+                    decision.teacher_id,
+                    decision.outcome.value,
+                    decision.rationale,
+                    decision.created_at,
+                ),
+            )
+        return decision
+
+    def get_teacher_decisions(
+        self,
+        report_id: str,
+    ) -> tuple[TeacherDecision, ...]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT decision_id, report_id, teacher_id, outcome,
+                    rationale, created_at
+                FROM teacher_decisions
+                WHERE report_id = ?
+                ORDER BY created_at, decision_id
+                """,
+                (report_id,),
+            ).fetchall()
+            return tuple(
+                TeacherDecision(
+                    decision_id=str(row["decision_id"]),
+                    report_id=str(row["report_id"]),
+                    teacher_id=str(row["teacher_id"]),
+                    outcome=TeacherOutcome(str(row["outcome"])),
+                    rationale=str(row["rationale"]),
+                    created_at=str(row["created_at"]),
+                )
+                for row in rows
+            )
+
     def get_attempts(self, job_id: str) -> tuple[JobAttempt, ...]:
         with self._lock:
             rows = self._connection.execute(
@@ -812,6 +992,26 @@ class SQLiteAnalysisRepository:
                     job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
                     report_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS teacher_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    report_id TEXT NOT NULL REFERENCES reports(job_id),
+                    teacher_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK (
+                        outcome IN (
+                            'no_issue',
+                            'needs_clarification',
+                            'policy_violation'
+                        )
+                    ),
+                    rationale TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        outcome != 'policy_violation'
+                        OR length(trim(rationale)) > 0
+                    )
+                );
+                CREATE INDEX IF NOT EXISTS teacher_decisions_report
+                    ON teacher_decisions (report_id, created_at, decision_id);
                 CREATE TABLE IF NOT EXISTS job_attempts (
                     job_id TEXT NOT NULL REFERENCES jobs(job_id),
                     attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
@@ -973,6 +1173,69 @@ def _duration_between(started_at: str | None, finished_at: str | None) -> int:
     start = datetime.fromisoformat(started_at)
     finish = datetime.fromisoformat(finished_at)
     return max(0, int((finish - start).total_seconds() * 1000))
+
+
+def _new_teacher_decision(
+    report_id: str,
+    teacher_id: str,
+    outcome: TeacherOutcome,
+    rationale: str,
+) -> TeacherDecision:
+    if not report_id.strip():
+        raise ValueError("report_id не может быть пустым.")
+    if not teacher_id.strip():
+        raise ValueError("teacher_id не может быть пустым.")
+    if not isinstance(outcome, TeacherOutcome):
+        raise ValueError("Неизвестный outcome преподавательского решения.")
+    if not isinstance(rationale, str):
+        raise ValueError("rationale должен быть строкой.")
+    if outcome is TeacherOutcome.POLICY_VIOLATION and not rationale.strip():
+        raise ValueError("Для policy_violation требуется непустое rationale.")
+    return TeacherDecision(
+        decision_id=str(uuid4()),
+        report_id=report_id,
+        teacher_id=teacher_id,
+        outcome=outcome,
+        rationale=rationale,
+        created_at=_now(),
+    )
+
+
+def _same_database_path(path: Path, database_path: Path | None) -> bool:
+    if database_path is None:
+        return False
+    try:
+        return os.path.samefile(path, database_path)
+    except OSError:
+        return path.resolve() == database_path.resolve()
+
+
+def _validate_database_integrity(connection: sqlite3.Connection) -> None:
+    integrity = connection.execute("PRAGMA integrity_check").fetchall()
+    if len(integrity) != 1 or integrity[0][0] != "ok":
+        raise RepositoryIntegrityError("Проверка целостности SQLite не пройдена.")
+
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    required_tables = {
+        "submissions",
+        "jobs",
+        "reports",
+        "job_attempts",
+        "teacher_decisions",
+    }
+    if not required_tables.issubset(tables):
+        raise RepositoryIntegrityError(
+            "Резервная копия не содержит полного набора таблиц анализа."
+        )
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise RepositoryIntegrityError(
+            "В резервной копии нарушены связи между записями."
+        )
 
 
 def _ensure_allowed_transition(

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import online_school.analysis as analysis_module
+
 from online_school import (
     AnalysisService,
+    AnalyzerRegistry,
     DefaultAnalysisContext,
     LengthAnalyzer,
+    RubricFeedback,
     TemplateAnalyzer,
     default_analyzer_registry,
 )
+from online_school.analysis import AnalysisReport
 from tests.conftest import valid_payload
 from online_school.validation import validate_submission
 
@@ -55,4 +60,46 @@ def test_registry_service_selects_analyzer_without_type_branching(catalog) -> No
         DefaultAnalysisContext(catalog.get("py-intro-1")),
     )
     assert report.analyzer_id == "length"
+
+
+def test_registry_loads_plugin_factory_from_entry_point(monkeypatch, catalog) -> None:
+    class ExamplePlugin:
+        analyzer_id = "example-plugin"
+        analyzer_version = "2.0"
+
+        def analyze(self, _submission, _context):
+            return AnalysisReport(
+                self.analyzer_id,
+                self.analyzer_version,
+                RubricFeedback(None, "plugin loaded"),
+            )
+
+    class EntryPoint:
+        name = "example-plugin"
+
+        def load(self):
+            return ExamplePlugin
+
+    class EntryPointCollection:
+        def select(self, *, group: str):
+            assert group == "online_school.analyzers"
+            return [EntryPoint()]
+
+    monkeypatch.setattr(
+        analysis_module,
+        "entry_points",
+        lambda: EntryPointCollection(),
+    )
+    registry = AnalyzerRegistry()
+    registry.load_entry_points()
+
+    submission = validate_submission(valid_payload(), catalog)
+    report = AnalysisService(registry).analyze(
+        submission,
+        "example-plugin",
+        DefaultAnalysisContext(catalog.get("py-intro-1")),
+    )
+
+    assert report.analyzer_id == "example-plugin"
+    assert report.analyzer_version == "2.0"
 
